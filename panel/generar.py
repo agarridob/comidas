@@ -21,6 +21,8 @@ import random
 import sqlite3
 from collections import Counter
 
+import httpx
+
 from . import avisos, config, db, ingredientes
 from .mealie import Mealie
 
@@ -343,7 +345,9 @@ def pon(m: Mealie, c: sqlite3.Connection, fecha: dt.date, tipo: str, receta_id: 
 def aprueba(m: Mealie, c: sqlite3.Connection, hoy: dt.date) -> int:
     """Pasa el borrador a Mealie desde `hoy`. Si entretanto alguien ocupó ese hueco
     en Mealie, gana lo de Mealie. Lo de días pasados se descarta. Las raciones del
-    congelador quedan apuntadas como tales (y en Mealie llevan la nota)."""
+    congelador quedan apuntadas como tales (y en Mealie llevan la nota). Un plato
+    cuya receta ya no existe en Mealie (borrada o rehecha) se salta y deja su hueco
+    vacío, en vez de tumbar la aprobación entera."""
     db.borra_borrador(c, dt.date.min, hoy - dt.timedelta(days=1))
     filas = db.borrador(c, hoy, dt.date.max)
     if not filas:
@@ -353,8 +357,16 @@ def aprueba(m: Mealie, c: sqlite3.Connection, hoy: dt.date) -> int:
     n = 0
     for f in filas:
         if (f["fecha"], f["tipo"]) not in ocupados:
-            m.crea_entrada(dt.date.fromisoformat(f["fecha"]), f["tipo"], f["receta_id"],
-                           "Del congelador" if f["congelador"] else "")
+            try:
+                m.crea_entrada(dt.date.fromisoformat(f["fecha"]), f["tipo"], f["receta_id"],
+                               "Del congelador" if f["congelador"] else "")
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code != 404:
+                    raise
+                print(f"aprobar: la receta {f['receta_id']} ya no existe en Mealie; "
+                      f"{f['fecha']} {f['tipo']} queda vacío")
+                db.borra_borrador_id(c, f["id"])
+                continue
             if f["congelador"]:
                 db.marca_del_congelador(c, f["fecha"], f["tipo"], f["receta_id"])
             n += 1

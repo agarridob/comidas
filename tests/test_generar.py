@@ -67,6 +67,8 @@ class PlanFake:
             return httpx.Response(200, json={"items": es, "total_pages": 1})
         if p == "/api/households/mealplans" and m == "POST":
             c = json.loads(req.content)
+            if c["recipeId"] not in self.recetas:
+                return httpx.Response(404, json={"detail": "Not Found"})
             id_ = self.mete(dt.date.fromisoformat(c["date"]), c["entryType"], c["recipeId"], c.get("text", ""))
             return httpx.Response(201, json=self.plan[id_])
         id_ = int(p.rsplit("/", 1)[1])
@@ -245,6 +247,18 @@ def test_aprueba_descarta_lo_de_dias_pasados(fake, m):
         # Se aprueba el miércoles: lunes y martes del borrador ya pasaron.
         assert generar.aprueba(m, c, LUNES + dt.timedelta(days=2)) == 7
         assert db.borrador(c, dt.date.min, dt.date.max) == []
+
+
+def test_aprueba_salta_recetas_borradas(fake, m):
+    with db.conexion() as c:
+        creadas = generar.genera(m, c, LUNES, DOMINGO_ANTES, random.Random(8))
+        # Entre generar y aprobar se borra en Mealie la receta de un plato.
+        borrada = creadas[0]["receta_id"]
+        del fake.recetas[borrada]
+        n_borrada = sum(b["receta_id"] == borrada for b in creadas)
+        assert generar.aprueba(m, c, DOMINGO_ANTES) == 11 - n_borrada
+        assert db.borrador(c, dt.date.min, dt.date.max) == []
+        assert len(fake.plan) == 11 - n_borrada
 
 
 def test_endpoints_borrador(fake, monkeypatch):
