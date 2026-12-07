@@ -254,6 +254,30 @@ def reparte_congelado(platos: list[tuple[tuple, dict]], libre: list[dict]) -> tu
     return apartado, {k for k, v in cubiertas.items() if v}
 
 
+def lleva(nombre: str, k: str) -> bool:
+    """¿El nombre lleva la clave `k` como palabras enteras? ("Alitas de pollo" lleva "alita")."""
+    return bool(k) and f" {k} " in f" {clave(nombre or '')} "
+
+
+def separa_nevera(platos: list[tuple[tuple, dict]], nevera: list[dict]) -> tuple[list[tuple[tuple, dict]], list[dict]]:
+    """Quita de cada plato los ingredientes que ya están en la nevera a tiempo para él
+    (el plato no cae después de su fecha límite). `platos`: [((fecha ISO, tipo,
+    receta_id), receta completa)]; `nevera`: filas de db.nevera. Sin cantidades: lo de
+    la nevera cubre todos los platos que lleguen a tiempo. Devuelve los platos con lo
+    que queda por comprar y, aparte, recetas con solo lo quitado (para enseñarlo)."""
+    quedan, quitado = [], []
+    for plato, receta in platos:
+        claves = [n["clave"] for n in nevera if plato[0] <= n["hasta"].isoformat()]
+        si, no = [], []
+        for ing in receta.get("recipeIngredient") or []:
+            hay = claves and any(lleva(l.nombre, k) for l in parsea_todas(ing) for k in claves)
+            (no if hay else si).append(ing)
+        quedan.append((plato, {**receta, "recipeIngredient": si} if no else receta))
+        if no:
+            quitado.append({"name": receta.get("name") or "", "recipeIngredient": no})
+    return quedan, quitado
+
+
 def agrega(recetas: list[dict]) -> list[Item]:
     """Junta los ingredientes de varias recetas completas de Mealie."""
     items: dict[str, Item] = {}

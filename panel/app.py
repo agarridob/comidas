@@ -143,6 +143,7 @@ def plan() -> JSONResponse:
             libres = db.huecos_libres(c, hoy, hasta)
             inventario = db.congelados(c)
             apartados = db.reservas(c, hoy, hasta)
+            nevera = db.nevera(c)
         crudo = [e for e in m.plan(desde, hasta) if e["entryType"] in TIPOS_PANEL]
         valoraciones = m.mis_valoraciones()
         recetas = {r["id"]: r for r in m.recetas()} if (filas or stock) else {}
@@ -171,6 +172,11 @@ def plan() -> JSONResponse:
                   "notas_receta": notas.get(f["receta_id"], [])}
                  for f in filas]
     entradas.sort(key=lambda e: (e["fecha"], e["tipo"] != "lunch"))
+    # Nevera: qué platos usan cada cosa a tiempo (desde hoy hasta su fecha límite).
+    a_tiempo = lambda n, e: hoy.isoformat() <= e["fecha"] <= n["hasta"].isoformat() \
+        and generar.usa(e["titulo"], n["clave"])  # noqa: E731
+    for e in entradas:
+        e["nevera"] = [n["nombre"] for n in nevera if a_tiempo(n, e)]
     del_dia = lambda d: [e for e in entradas if e["fecha"] == d.isoformat()]  # noqa: E731
     # Si algo acabó en un hueco quitado (p. ej. al posponer), manda el plato.
     libres -= {(e["fecha"], e["tipo"]) for e in entradas}
@@ -197,7 +203,48 @@ def plan() -> JSONResponse:
                           for e in entradas if (e["fecha"], e["tipo"], e["receta_id"]) == (a["fecha"], a["tipo"], a["receta_id"])]}
             for f in inventario
         ],
+        # Ingredientes frescos con fecha límite; sin `platos`, el panel avisa en Hoy.
+        "nevera": [
+            {"clave": n["clave"], "nombre": n["nombre"], "hasta": n["hasta"].isoformat(),
+             "platos": [{"fecha": e["fecha"], "tipo": e["tipo"], "titulo": e["titulo"], "borrador": e["borrador"]}
+                        for e in entradas if a_tiempo(n, e)]}
+            for n in nevera
+        ],
     })
+
+
+class Nevera(BaseModel):
+    texto: str = Field(min_length=1, max_length=200)
+    hasta: dt.date   # último día en que se puede comer
+
+
+@app.post("/api/nevera")
+def a_la_nevera(n: Nevera) -> dict:
+    """Apunta algo fresco en la nevera ("alitas de pollo") con su fecha límite. El
+    borrador le busca un plato a tiempo; si ya estaba, se cambia la fecha."""
+    hoy = _hoy()
+    if n.hasta < hoy:
+        raise HTTPException(422, "Esa fecha ya ha pasado")
+    nombre = n.texto.strip()
+    linea = ingredientes.parsea_congelado(nombre)
+    clave = ingredientes.clave(linea.nombre) if linea else ""
+    if not clave:
+        raise HTTPException(422, "No entiendo qué es")
+    nombre = nombre[:1].upper() + nombre[1:]
+    with db.conexion() as c:
+        db.mete_nevera(c, clave, nombre, n.hasta, hoy)
+    return {"clave": clave, "nombre": nombre, "hasta": n.hasta.isoformat()}
+
+
+class QuitaNevera(BaseModel):
+    clave: str
+
+
+@app.post("/api/nevera/quitar")
+def quita_nevera(q: QuitaNevera) -> dict:
+    """Se gastó o se tiró: fuera de la nevera."""
+    with db.conexion() as c:
+        return {"quitado": db.saca_nevera(c, q.clave)}
 
 
 class Congelar(BaseModel):
@@ -297,7 +344,7 @@ def genera_borrador(g: Generar) -> dict:
 @app.post("/api/borrador/{borrador_id}/cambiar")
 def cambia_borrador(borrador_id: int) -> dict:
     with _cliente() as m, db.conexion() as c:
-        if generar.cambia(m, c, borrador_id) is None:
+        if generar.cambia(m, c, borrador_id, hoy=_hoy()) is None:
             raise HTTPException(404, "Ese plato ya no está en el borrador")
     return {"ok": True}
 
@@ -348,7 +395,8 @@ class Poner(BaseModel):
 def pon_hueco(p: Poner) -> dict:
     """Vuelve a ocupar un hueco libre: deshace un Quitar o sortea un plato al borrador."""
     with _cliente() as m, db.conexion() as c:
-        r = generar.pon(m, c, p.fecha, p.tipo, p.receta_id, congelador=p.congelador, aprobado=p.aprobado)
+        r = generar.pon(m, c, p.fecha, p.tipo, p.receta_id, congelador=p.congelador, aprobado=p.aprobado,
+                        hoy=_hoy())
     return {"puesto": r is not None}
 
 
@@ -484,11 +532,13 @@ def compra_del_plan() -> JSONResponse:
     añade nada). Básicos, opcionales y lo ya pendiente en la lista salen desmarcados.
     Lo que hay en el congelador (y no está apartado para otro plato) también: si
     cubre solo una parte, se propone comprar el resto. `apartar` es lo que se toma
-    del congelador para cada plato si se pasa la compra así."""
+    del congelador para cada plato si se pasa la compra así. Lo que está en la nevera
+    para los platos que caen antes de su fecha límite sale aparte (`nevera`), desmarcado."""
     hoy = _hoy()
     with _cliente() as m, db.conexion() as c:
         platos, ya_hechos = _platos_compra(m, c, hoy)
         libre = db.congelado_libre(c)
+        nevera = [n for n in db.nevera(c) if n["hasta"] >= hoy]
         recetas = {}
         for e in platos:
             slug = e["recipe"]["slug"]
@@ -496,9 +546,12 @@ def compra_del_plan() -> JSONResponse:
                 recetas[slug] = m.receta(slug)
     with _ha() as h:
         en_lista = {ingredientes.clave(i.get("summary") or "") for i in h.items() if i.get("status") != "completed"}
-    items = ingredientes.agrega([recetas[e["recipe"]["slug"]] for e in platos])
-    apartado, cubiertas = ingredientes.reparte_congelado(
-        [((e["date"], e["entryType"], e["recipeId"]), recetas[e["recipe"]["slug"]]) for e in platos], libre)
+    pares, de_nevera = ingredientes.separa_nevera(
+        [((e["date"], e["entryType"], e["recipeId"]), recetas[e["recipe"]["slug"]]) for e in platos], nevera)
+    items = ingredientes.agrega([r for _, r in pares])
+    en_nevera = ingredientes.agrega(de_nevera)
+    claves_nevera = {it.clave for it in en_nevera}
+    apartado, cubiertas = ingredientes.reparte_congelado(pares, libre)
 
     def item(it: ingredientes.Item) -> dict:
         suyo = [a for a in apartado if a.clave == it.clave]
@@ -507,6 +560,8 @@ def compra_del_plan() -> JSONResponse:
             "basico": it.basico, "opcional": it.opcional, "en_lista": it.clave in en_lista,
             "marcado": not (it.basico or it.opcional or it.clave in en_lista),
             "congelador": None, "parcial": False, "apartar": [],
+            # En la nevera para otros platos: esto es para los que caen después.
+            "nevera": False, "nevera_parte": it.clave in claves_nevera,
         }
         if not suyo:
             return out
@@ -537,7 +592,11 @@ def compra_del_plan() -> JSONResponse:
         "ya_hechos": ya_hechos,
         "platos": [{"fecha": e["date"], "tipo": e["entryType"], "receta_id": e["recipeId"],
                     "titulo": e["recipe"]["name"]} for e in platos],
-        "items": [item(it) for it in items],
+        "items": [item(it) for it in items] + [
+            {"texto": it.texto(), "nombre": it.nombre, "cantidad": it.cantidad(), "recetas": it.recetas,
+             "basico": it.basico, "opcional": it.opcional, "en_lista": it.clave in en_lista, "marcado": False,
+             "congelador": None, "parcial": False, "apartar": [], "nevera": True, "nevera_parte": False}
+            for it in en_nevera],
     })
 
 

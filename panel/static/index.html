@@ -108,6 +108,18 @@
   .congelador .cg-sub ~ .cg-sub{border-top:1px solid var(--line);margin-top:.3rem}
   .congelador .cg-sub + .cg-fila{border-top:0}
   .cg-anadir{margin:.8rem 0 0}
+  .cg-anadir select{flex:0 0 auto;border:1px solid var(--line2);background:var(--card);color:var(--ink);
+    border-radius:12px;padding:.5rem .6rem;font:inherit;font-size:.88rem;min-height:44px;max-width:9.5rem}
+  .nv-hasta{display:block;color:var(--muted);font-size:.74rem;margin-top:.1rem}
+  .nv-hasta.pronto{color:var(--rojo);font-weight:700}
+  .prep-nv{display:block;color:var(--verde);font-size:.74rem;font-weight:600;margin-top:.1rem}
+  .tag.nevera{color:var(--verde);border-color:color-mix(in srgb,var(--verde) 45%,transparent)}
+  .pill.nevera{background:color-mix(in srgb,var(--verde) 14%,var(--card));color:var(--verde)}
+  /* Algo de la nevera sin plato que lo use a tiempo */
+  .aviso-nevera{background:color-mix(in srgb,var(--verde) 14%,var(--card));border-color:transparent;
+    display:flex;gap:.9rem;align-items:flex-start}
+  .aviso-nevera .ico{font-size:1.5rem;line-height:1}
+  .aviso-nevera b{color:var(--verde)}
   .prep-cg{display:block;color:var(--frio);font-size:.74rem;font-weight:600;margin-top:.1rem}
   .tag.sobras{color:var(--frio);border-color:color-mix(in srgb,var(--frio) 45%,transparent)}
   .tag.falta{color:var(--rojo);border-color:color-mix(in srgb,var(--rojo) 45%,transparent)}
@@ -358,7 +370,8 @@ function pintaHoy() {
         ? ` <span class="tag falta">⚠ no consta en el congelador</span>`
         : e.del_congelador
         ? ` <span class="tag sobras">❄ del congelador</span>`
-        : e.congelable && e.raciones > 1 ? ` <span class="tag" style="color:var(--frio)">❄ haz ${e.raciones} raciones · ${e.raciones - 1} al congelador</span>` : ""}
+        : e.congelable && e.raciones > 1 ? ` <span class="tag" style="color:var(--frio)">❄ haz ${e.raciones} raciones · ${e.raciones - 1} al congelador</span>` : ""}${
+        (e.nevera || []).length ? ` <span class="tag nevera">🥬 ${esc(e.nevera.join(", ").toLowerCase())} de la nevera</span>` : ""}
       <div class="plato">${platoTitulo(e)}</div>
       ${e.tiempo ? `<div class="meta">⏱ ${esc(e.tiempo)}</div>` : ""}
       ${e.nota ? `<div class="meta">${esc(e.nota)}</div>` : ""}
@@ -383,6 +396,12 @@ function pintaHoy() {
              para la ${TIPO[e.tipo].toLowerCase()} de mañana: ${platoTitulo(e)}.`}
         <div class="fila"><button class="btn frio-btn" onclick="descongelado('${e.fecha}','${e.tipo}',true)">Hecho, está en el frigo</button></div>
       </div></div>`);
+  // Lo de la nevera que ningún plato usa antes de que se estropee.
+  for (const n of (p.nevera || []).filter(n => !n.platos.length)) h.push(`<div class="card aviso-nevera"><div class="ico">🥬</div><div>
+      <b>Tienes ${esc(n.nombre.toLowerCase())} hasta ${hastaTxt(n.hasta)}</b> y ningún plato lo usa.
+      <div class="meta">Genera el borrador, o cambia (↻) o pon (＋) un plato de antes de esa fecha: saldrá una receta que lo lleve en el nombre.</div>
+      <div class="fila"><button class="btn" onclick="vista('semana')">Ver el plan</button>
+        <button class="btn" onclick="quitaNevera('${esc(n.clave)}')">Ya no lo tengo</button></div></div></div>`);
   const nb = p.semana.filter(e => e.borrador).length;
   if (nb) h.push(`<div class="card borrador-card aviso-borrador"><span class="tag ahora">Borrador</span>
       <div class="meta" style="margin-top:.5rem">Hay ${nb} ${nb === 1 ? "plato" : "platos"} del borrador por aprobar.</div>
@@ -422,6 +441,7 @@ function htmlPlato(e) {
       : e.del_congelador ? `<span class="pill frio">❄ Del congelador</span>`
       : e.congelable && e.raciones > 1 ? `<span class="pill cocina" >Haz ${e.raciones} · ${e.raciones - 1} al congelador</span>` : "",
     (e.congelados || []).length ? `<span class="pill frio">❄ ${esc(e.congelados.join(", "))}</span>` : "",
+    (e.nevera || []).length ? `<span class="pill nevera">🥬 ${esc(e.nevera.join(", "))}</span>` : "",
     e.borrador ? "" : miniEstrellas(e),
   ].join("");
   return `<div class="e ${e.borrador ? "es-borrador" : ""} ${e.del_congelador ? "recalentar" : ""}"><div>
@@ -506,10 +526,54 @@ function pintaSemana() {
   $("badge-semana").hidden = !borrador.length;
 }
 
-// El inventario llega con el plan; se pinta al final de la columna Compra.
+// El inventario (nevera y congelador) llega con el plan; se pinta al final de la columna Compra.
 function pintaCongelador() {
   const el = $("cg");
-  if (el && PLAN) el.innerHTML = htmlCongelador();
+  if (el && PLAN) el.innerHTML = htmlNevera() + htmlCongelador();
+}
+
+// "hoy", "mañana", "el miércoles" (esta semana) o "el 18 dic".
+const hastaTxt = f => f === PLAN.hoy ? "hoy" : f === sumaDias(PLAN.hoy, 1) ? "mañana"
+  : f <= sumaDias(PLAN.hoy, 6) ? "el " + new Date(f + "T12:00").toLocaleDateString("es-ES", {weekday: "long"})
+  : "el " + fechaDM(f);
+
+function htmlNevera() {
+  const nv = PLAN.nevera || [];
+  const filas = nv.map(n => `<div class="cg-fila"><span>${esc(n.nombre)}
+        <small class="nv-hasta ${n.hasta <= sumaDias(PLAN.hoy, 1) ? "pronto" : ""}">hasta ${hastaTxt(n.hasta)}</small>${n.platos.length
+          ? n.platos.map(a => `<small class="prep-r">🥬 para la ${esc(paraPlato(a))}: ${esc(a.titulo)}${a.borrador ? " (borrador)" : ""}</small>`).join("")
+          : `<small class="prep-r" style="color:var(--rojo)">⚠ ningún plato lo usa a tiempo</small>`}</span>
+        <span class="cg-n"><button class="btn" onclick="quitaNevera('${esc(n.clave)}')" aria-label="Quitar">✕</button></span></div>`).join("");
+  // Hasta cuándo se puede comer: de hoy a dentro de 9 días; por defecto, pasado mañana.
+  const dias = Array.from({length: 10}, (_, i) => sumaDias(PLAN.hoy, i));
+  const opciones = dias.map((f, i) => `<option value="${f}" ${i === 2 ? "selected" : ""}>${i < 2 ? hastaTxt(f)
+    : new Date(f + "T12:00").toLocaleDateString("es-ES", {weekday: "short", day: "numeric"})}</option>`).join("");
+  return `<h2>Nevera</h2><div class="card congelador">
+    ${filas || `<div class="meta">Nada apuntado.</div>`}
+    <form class="anadir cg-anadir" onsubmit="aLaNevera(event)"><input id="nv-nuevo" placeholder="Por ej. alitas de pollo"
+      autocomplete="off" enterkeyhint="done" aria-label="Qué hay en la nevera">
+      <select id="nv-hasta" aria-label="Hasta cuándo se puede comer">${opciones}</select>
+      <button class="btn">Apuntar</button></form>
+    <div class="meta cg-ayuda">Lo fresco que hay que gastar pronto, con el último día en que se puede comer. El borrador
+      (y ↻ / ＋ en el plan) busca una receta que lo lleve en el nombre para un día de antes; la compra no lo vuelve a pedir
+      para esos platos. Sale solo cuando pasa el día del plato, o cuando caduca.</div></div>`;
+}
+
+async function aLaNevera(ev) {
+  ev.preventDefault();
+  const texto = $("nv-nuevo").value.trim(), hasta = $("nv-hasta").value;
+  if (!texto) return;
+  try {
+    const r = await api("/api/nevera", {method: "POST", body: JSON.stringify({texto, hasta})});
+    await cargaPlan(); PREP = null; pintaPrep(); toast(`A la nevera: ${r.nombre}, hasta ${hastaTxt(r.hasta)}`);
+  } catch (e) { fallo(e); }
+}
+
+async function quitaNevera(clave) {
+  try {
+    await api("/api/nevera/quitar", {method: "POST", body: JSON.stringify({clave})});
+    await cargaPlan(); PREP = null; pintaPrep();
+  } catch (e) { fallo(e); }
 }
 // Unidades que se cuentan de una en una (− / +); el peso o el volumen solo se quita.
 const CONTABLE = u => !u || !["g", "kg", "ml", "cl", "l"].includes(u);
@@ -785,8 +849,9 @@ function pintaCompra() {
 let PREP = null;   // null = cerrado; {cargando} | datos de /api/compra/plan
 // Del congelador: entero (no se compra) o una parte (se compra el resto).
 const ENTERO_CG = i => i.congelador !== null && !i.parcial;
-const MOTIVO = i => ENTERO_CG(i) ? "❄ en el congelador" : i.en_lista ? "ya en la lista" : i.basico ? "despensa"
-  : i.opcional ? "opcional" : "";
+const MOTIVO = i => i.nevera ? "🥬 en la nevera" : ENTERO_CG(i) ? "❄ en el congelador" : i.en_lista ? "ya en la lista"
+  : i.basico ? "despensa" : i.opcional ? "opcional" : "";
+const NOTA_NV = i => i.nevera_parte ? `<small class="prep-nv">🥬 Hay en la nevera para los primeros platos; esto es para los de después</small>` : "";
 const NOTA_CG = i => i.congelador === null ? ""
   : `<small class="prep-cg">❄ ${i.parcial ? `${esc(i.congelador)} del congelador; esto es lo que falta`
       : i.marcado ? "Se compra aunque lo hay en el congelador" : `Sale del congelador${i.congelador ? ` (${esc(i.congelador)})` : ""}`}</small>`;
@@ -806,8 +871,8 @@ function htmlPrep() {
       <button class="btn" onclick="cerrarPrep()">Cerrar</button></div>`;
   const fila = (i, n) => `<label class="item ${i.marcado ? "" : "apagado"}">
       <input type="checkbox" ${i.marcado ? "checked" : ""} onchange="PREP.items[${n}].marcado=this.checked;pintaPrep()">
-      <span><span class="prep-n">${esc(i.texto)}</span>${MOTIVO(i) ? ` <span class="tag ${ENTERO_CG(i) ? "sobras" : ""}">${MOTIVO(i)}</span>` : ""}
-      ${NOTA_CG_VISIBLE(i)}<small class="prep-r">${esc(i.recetas.join(" · "))}</small></span></label>`;
+      <span><span class="prep-n">${esc(i.texto)}</span>${MOTIVO(i) ? ` <span class="tag ${i.nevera ? "nevera" : ENTERO_CG(i) ? "sobras" : ""}">${MOTIVO(i)}</span>` : ""}
+      ${NOTA_CG_VISIBLE(i)}${NOTA_NV(i)}<small class="prep-r">${esc(i.recetas.join(" · "))}</small></span></label>`;
   const idx = p.items.map((i, n) => [i, n]);
   const sel = p.items.filter(i => i.marcado).length;
   return `<div class="card prep">

@@ -65,15 +65,16 @@ def _sortea(candidatas: list[dict], rng: random.Random, favoritas: set[str] = fr
     return rng.choices(candidatas, weights=pesos)[0]
 
 
+def usa(nombre: str, clave: str) -> bool:
+    """¿El nombre (de una receta o de un ingrediente) lleva esa clave, como palabras
+    enteras? "Alitas de pollo al horno" lleva "alita" y "alita de pollo"."""
+    return ingredientes.lleva(nombre, clave)
+
+
 def usan_congelado(recetas: list[dict], claves: set[str]) -> set[str]:
     """Ids de las recetas cuyo nombre lleva algo del congelador ("Lubina al horno" con
     lubina congelada). Solo el nombre: el resumen de Mealie no trae ingredientes."""
-    out = set()
-    for r in recetas:
-        nombre = f" {ingredientes.clave(r.get('name') or '')} "
-        if any(f" {k} " in nombre for k in claves):
-            out.add(r["id"])
-    return out
+    return {r["id"] for r in recetas if any(usa(r.get("name") or "", k) for k in claves)}
 
 
 def sirve_para(receta: dict, tipo: str) -> bool:
@@ -171,6 +172,67 @@ def coloca_congelador(huecos_: list[tuple[dt.date, str]], disponibles: dict[str,
     return out
 
 
+# --- Nevera ----------------------------------------------------------------------
+
+def sin_plato(nevera: list[dict], platos: list[tuple[str, str]]) -> list[dict]:
+    """Lo de la nevera que ningún plato usa a tiempo. `platos`: (fecha ISO, nombre) de
+    lo planificado desde hoy; un plato la usa si su nombre la lleva y cae no más tarde
+    de su fecha límite."""
+    return [n for n in nevera
+            if not any(f <= n["hasta"].isoformat() and usa(nombre, n["clave"]) for f, nombre in platos)]
+
+
+def coloca_nevera(huecos_: list[tuple[dt.date, str]], indices: list[int], pendientes: list[dict],
+                  recetas: list[dict], fijas: list[dict], recientes: set[str],
+                  rng: random.Random) -> dict[int, dict]:
+    """A cada cosa de la nevera sin plato, una receta que la lleve en el nombre, en un
+    hueco de `indices` que caiga a tiempo (el más temprano que le sirva). Primero lo que
+    caduca antes. Se respetan las reglas de variedad con `fijas` si se puede; si no, se
+    relajan: antes que tirar algo, repetir. Lo que no encuentra receta o hueco a tiempo
+    se queda sin colocar (el panel avisa). Devuelve índice -> receta."""
+    usadas = {r["id"] for r in fijas}
+    cuenta = Counter(s for r in fijas for s in _slugs(r))
+    libres = set(indices)
+    out: dict[int, dict] = {}
+    for n in sorted(pendientes, key=lambda n: n["hasta"]):
+        # Una receta ya colocada puede llevar también esto (pollo con pimientos).
+        if any(huecos_[i][0] <= n["hasta"] and usa(r.get("name") or "", n["clave"]) for i, r in out.items()):
+            continue
+        a_tiempo = [i for i in libres if huecos_[i][0] <= n["hasta"]]
+        cands = [r for r in recetas if r["id"] not in usadas and usa(r.get("name") or "", n["clave"])
+                 and any(sirve_para(r, huecos_[i][1]) for i in a_tiempo)]
+        r = _sortea([r for r in cands if _cabe(r, cuenta)], rng, recientes=recientes) or \
+            _sortea(cands, rng, recientes=recientes)
+        if r is None:
+            continue
+        i = min((i for i in a_tiempo if sirve_para(r, huecos_[i][1])),
+                key=lambda i: (huecos_[i][0], huecos_[i][1] != "lunch"))
+        out[i] = r
+        libres.discard(i)
+        usadas.add(r["id"])
+        cuenta.update(_slugs(r))
+    return out
+
+
+def nombre_entrada(e: dict) -> str:
+    """Nombre de un plato de Mealie: el de la receta o, si es una nota suelta, su título."""
+    return (e.get("recipe") or {}).get("name") or e.get("title") or ""
+
+
+def _nevera_sin_plato(m: Mealie, c: sqlite3.Connection, hoy: dt.date, por_id: dict[str, dict], *,
+                      sin_borrador: int | None = None, extra: list[tuple[str, str]] = ()) -> list[dict]:
+    """Lo de la nevera (sin caducar) que nada de lo planificado desde hoy usa a tiempo:
+    ni lo aprobado en Mealie, ni el borrador (salvo la fila `sin_borrador`), ni `extra`."""
+    items = [n for n in db.nevera(c) if n["hasta"] >= hoy]
+    if not items:
+        return []
+    hasta = max(n["hasta"] for n in items)
+    platos = [(e["date"], nombre_entrada(e)) for e in m.plan(hoy, hasta)]
+    platos += [(b["fecha"], (por_id.get(b["receta_id"]) or {}).get("name") or "")
+               for b in db.borrador(c, hoy, hasta) if b["id"] != sin_borrador]
+    return sin_plato(items, platos + list(extra))
+
+
 # --- Contra Mealie y la base de datos del panel -------------------------------------
 
 def _recientes(m: Mealie, lunes: dt.date) -> set[str]:
@@ -186,15 +248,21 @@ def sincroniza(m: Mealie, c: sqlite3.Connection, hoy: dt.date) -> None:
     """Aplica al inventario los platos de los últimos 14 días que ya pasaron: un
     congelable cocinado mete (raciones - 1) al congelador; una ración del congelador
     comida, saca 1. Cada plato se procesa una sola vez. Los ingredientes congelados
-    apartados para platos ya pasados también salen."""
+    apartados para platos ya pasados también salen. De la nevera sale lo que usó un
+    plato ya pasado (apuntado antes de ese día) y lo que caducó."""
     desde, hasta = hoy - dt.timedelta(days=14), hoy - dt.timedelta(days=1)
     db.consume_reservas(c, hasta)
+    db.caduca_nevera(c, hoy)
+    nevera = db.nevera(c)
     hechos = db.procesados(c, desde, hasta)
     del_cong = db.del_congelador(c, desde, hasta)
     for e in m.plan(desde, hasta):
         clave = (e["date"], e["entryType"], e.get("recipeId"))
         if not e.get("recipeId") or clave in hechos:
             continue
+        for n in nevera:
+            if n["desde"].isoformat() <= e["date"] <= n["hasta"].isoformat() and usa(nombre_entrada(e), n["clave"]):
+                db.saca_nevera(c, n["clave"])
         if (e["date"], e["entryType"]) in del_cong:
             db.suma_congelador(c, e["recipeId"], -1)
         elif es_congelable(e.get("recipe")):
@@ -291,7 +359,8 @@ def genera(m: Mealie, c: sqlite3.Connection, lunes: dt.date, hoy: dt.date,
     """Genera (o regenera) el borrador de la semana de `lunes` en la base de datos.
     Primero coloca lo que hay en el congelador; el resto se sortea. Lo ya aprobado (en
     Mealie) se respeta y cuenta para las reglas; el borrador anterior de esa semana se
-    sustituye. Los huecos quitados a mano se quedan libres."""
+    sustituye. Los huecos quitados a mano se quedan libres. Lo de la nevera que ningún
+    plato usa va antes del sorteo a un hueco que caiga antes de su fecha límite."""
     rng = rng or random.Random()
     sincroniza(m, c, hoy)
     aprobadas = m.plan(*_semana(lunes))
@@ -307,9 +376,15 @@ def genera(m: Mealie, c: sqlite3.Connection, lunes: dt.date, hoy: dt.date,
     # Lo del congelador cuenta para las reglas y no se vuelve a sortear esa semana.
     fijas += list(del_congelador.values())
     recientes = _recientes(m, lunes)
+    pendientes = _nevera_sin_plato(m, c, hoy, por_id, extra=[
+        (libres[i][0].isoformat(), r.get("name") or "") for i, r in del_congelador.items()])
+    de_nevera = coloca_nevera(libres, resto, pendientes, recetas, fijas, recientes, rng)
+    resto = [i for i in resto if i not in de_nevera]
+    fijas += list(de_nevera.values())
     favoritas = usan_congelado(recetas, {f["clave"] for f in db.congelado_libre(c)})
     sorteo = elige(recetas, [libres[i][1] for i in resto], fijas, recientes, rng, favoritas)
     elegidas: dict[int, tuple[dict, bool]] = {i: (r, True) for i, r in del_congelador.items()}
+    elegidas.update({i: (r, False) for i, r in de_nevera.items()})
     elegidas.update({i: (r, False) for i, r in zip(resto, sorteo) if r is not None})
     return [
         db.mete_borrador(c, libres[i][0], libres[i][1], r["id"], congelador=cong)
@@ -317,16 +392,18 @@ def genera(m: Mealie, c: sqlite3.Connection, lunes: dt.date, hoy: dt.date,
     ]
 
 
-def cambia(m: Mealie, c: sqlite3.Connection, borrador_id: int, rng: random.Random | None = None) -> dict | None:
+def cambia(m: Mealie, c: sqlite3.Connection, borrador_id: int, rng: random.Random | None = None,
+           hoy: dt.date | None = None) -> dict | None:
     """Sortea otra receta para un plato del borrador, respetando el resto de la semana
     (lo aprobado en Mealie y el resto del borrador). Si era una ración del congelador,
-    esa ración se queda congelada para otra semana."""
+    esa ración se queda congelada para otra semana. Si hay algo en la nevera sin plato
+    y el hueco cae a tiempo, sale una receta que lo lleve."""
     rng = rng or random.Random()
     fila = db.borrador_uno(c, borrador_id)
     if fila is None:
         return None
     nueva = _sortea_hueco(m, c, dt.date.fromisoformat(fila["fecha"]), fila["tipo"], rng,
-                          sin_borrador=borrador_id, evita=fila["receta_id"])
+                          sin_borrador=borrador_id, evita=fila["receta_id"], hoy=hoy)
     if nueva is not None:
         db.cambia_borrador(c, borrador_id, nueva["id"])
         fila.update(receta_id=nueva["id"], congelador=0)
@@ -334,17 +411,27 @@ def cambia(m: Mealie, c: sqlite3.Connection, borrador_id: int, rng: random.Rando
 
 
 def _sortea_hueco(m: Mealie, c: sqlite3.Connection, fecha: dt.date, tipo: str, rng: random.Random, *,
-                  sin_borrador: int | None = None, evita: str | None = None) -> dict | None:
+                  sin_borrador: int | None = None, evita: str | None = None,
+                  hoy: dt.date | None = None) -> dict | None:
     """Una receta para un hueco, respetando el resto de su semana (lo aprobado en Mealie
-    y el borrador, salvo la fila `sin_borrador`). `evita` no puede salir."""
+    y el borrador, salvo la fila `sin_borrador`). `evita` no puede salir. Si algo de
+    la nevera no tiene plato y este hueco cae a tiempo, primero una receta que lo lleve."""
+    hoy = hoy or dt.date.today()
     lunes = fecha - dt.timedelta(days=fecha.weekday())
     recetas = m.recetas()
     por_id = {r["id"]: r for r in recetas}
     ids = [e.get("recipeId") for e in m.plan(*_semana(lunes))]
     ids += [b["receta_id"] for b in db.borrador(c, *_semana(lunes)) if b["id"] != sin_borrador]
     resto = [por_id[i] for i in ids if i in por_id]
+    recientes = _recientes(m, lunes)
+    pendientes = [n for n in _nevera_sin_plato(m, c, hoy, por_id, sin_borrador=sin_borrador) if fecha <= n["hasta"]]
+    if pendientes:
+        r = coloca_nevera([(fecha, tipo)], [0], pendientes, [r for r in recetas if r["id"] != evita],
+                          resto, recientes, rng).get(0)
+        if r is not None:
+            return r
     favoritas = usan_congelado(recetas, {f["clave"] for f in db.congelado_libre(c)})
-    return elige(recetas, [tipo], resto, _recientes(m, lunes), rng, favoritas,
+    return elige(recetas, [tipo], resto, recientes, rng, favoritas,
                  excluye={evita} if evita else set())[0]
 
 
@@ -376,7 +463,8 @@ def quita_aprobado(m: Mealie, c: sqlite3.Connection, entrada_id: int) -> dict:
 
 
 def pon(m: Mealie, c: sqlite3.Connection, fecha: dt.date, tipo: str, receta_id: str | None = None, *,
-        congelador: bool = False, aprobado: bool = False, rng: random.Random | None = None) -> dict | None:
+        congelador: bool = False, aprobado: bool = False, rng: random.Random | None = None,
+        hoy: dt.date | None = None) -> dict | None:
     """Vuelve a ocupar un hueco libre. Con `receta_id` (deshacer un Quitar) se repone
     tal cual: en Mealie si estaba aprobado, en el borrador si no. Sin ella, se sortea
     una receta y va al borrador, para aprobarla como el resto. Si el hueco ya está
@@ -392,7 +480,7 @@ def pon(m: Mealie, c: sqlite3.Connection, fecha: dt.date, tipo: str, receta_id: 
             db.marca_del_congelador(c, fecha.isoformat(), tipo, receta_id)
         return e
     if not receta_id:
-        nueva = _sortea_hueco(m, c, fecha, tipo, rng or random.Random())
+        nueva = _sortea_hueco(m, c, fecha, tipo, rng or random.Random(), hoy=hoy)
         if nueva is None:
             return None
         receta_id, congelador = nueva["id"], False

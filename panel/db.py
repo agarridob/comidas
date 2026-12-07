@@ -16,6 +16,9 @@ HA, de la lista de la compra. Aquí solo vive el estado del panel:
 - reserva_congelado: lo de `congelado` apartado para un plato aprobado al preparar la
                  compra (no se compra; la víspera, aviso de pasarlo al frigo). Al pasar
                  el día, se descuenta del inventario.
+- nevera:        ingredientes frescos con fecha de "usar antes de" ("alitas · hasta el
+                 miércoles"). El borrador les busca un hueco a tiempo; salen al pasar
+                 el día del plato que los usa, o solos al caducar.
 
 El fichero está en /var/lib/comidas (StateDirectory de systemd); conviene que entre
 en el backup del servidor.
@@ -102,6 +105,16 @@ CREATE TABLE IF NOT EXISTS reserva_congelado (
     unidad    TEXT NOT NULL DEFAULT '',
     cantidad  TEXT,
     PRIMARY KEY (fecha, tipo, clave, unidad)
+);
+
+-- Ingredientes frescos de la nevera, por clave normalizada (ingredientes.clave).
+-- hasta: último día en que se pueden comer (ISO). desde: día en que se apuntó; los
+-- platos anteriores no lo gastan.
+CREATE TABLE IF NOT EXISTS nevera (
+    clave   TEXT PRIMARY KEY,
+    nombre  TEXT NOT NULL,
+    hasta   TEXT NOT NULL,
+    desde   TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS descongelado (
@@ -350,6 +363,33 @@ def consume_reservas(c: sqlite3.Connection, hasta: dt.date) -> int:
             suma_congelado(c, r["clave"], r["unidad"], -r["cantidad"])
     c.execute("DELETE FROM reserva_congelado WHERE fecha <= ?", (hasta.isoformat(),))
     return len(hechas)
+
+
+# --- Nevera -----------------------------------------------------------------------
+
+def nevera(c: sqlite3.Connection) -> list[dict]:
+    """Lo apuntado en la nevera, de lo que caduca antes a lo que caduca después.
+    hasta y desde como dt.date."""
+    filas = c.execute("SELECT clave, nombre, hasta, desde FROM nevera ORDER BY hasta, clave")
+    return [{"clave": f["clave"], "nombre": f["nombre"], "hasta": dt.date.fromisoformat(f["hasta"]),
+             "desde": dt.date.fromisoformat(f["desde"])} for f in filas]
+
+
+def mete_nevera(c: sqlite3.Connection, clave: str, nombre: str, hasta: dt.date, hoy: dt.date) -> None:
+    """Apunta algo en la nevera. Si ya estaba (misma clave), se cambian nombre y fecha."""
+    c.execute("INSERT INTO nevera (clave, nombre, hasta, desde) VALUES (?, ?, ?, ?) "
+              "ON CONFLICT(clave) DO UPDATE SET nombre = excluded.nombre, hasta = excluded.hasta, "
+              "desde = excluded.desde",
+              (clave, nombre, hasta.isoformat(), hoy.isoformat()))
+
+
+def saca_nevera(c: sqlite3.Connection, clave: str) -> bool:
+    return c.execute("DELETE FROM nevera WHERE clave = ?", (clave,)).rowcount > 0
+
+
+def caduca_nevera(c: sqlite3.Connection, hoy: dt.date) -> int:
+    """Fuera lo que tenía que comerse antes de hoy."""
+    return c.execute("DELETE FROM nevera WHERE hasta < ?", (hoy.isoformat(),)).rowcount
 
 
 def procesados(c: sqlite3.Connection, desde: dt.date, hasta: dt.date) -> set[tuple[str, str, str]]:
