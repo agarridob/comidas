@@ -68,7 +68,7 @@ class FakeMealie:
             if m == "PUT":
                 cuerpo = json.loads(req.content)
                 assert cuerpo["id"] == id_ and cuerpo["groupId"] and cuerpo["userId"]
-                self.plan[id_] = {**self.plan[id_], "date": cuerpo["date"]}
+                self.plan[id_] = {**self.plan[id_], "date": cuerpo["date"], "text": cuerpo["text"]}
             return httpx.Response(200, json=self.plan[id_])
         if p == "/api/users/self/ratings":
             return httpx.Response(200, json={"ratings": [{"recipeId": k, "rating": v} for k, v in self.ratings.items()]})
@@ -78,6 +78,8 @@ class FakeMealie:
                      "createdAt": f"2026-10-0{len(self.comentarios) + 1}T20:00:00", "user": {"username": "usuario"}}
             self.comentarios.append(nuevo)
             return httpx.Response(201, json=nuevo)
+        if p == "/api/comments":
+            return httpx.Response(200, json={"items": self.comentarios, "total_pages": 1})
         if p.endswith("/comments"):
             slug = p.split("/")[3]
             rid = next(e["recipe"]["id"] for e in self.plan.values() if e["recipe"] and e["recipe"]["slug"] == slug)
@@ -417,6 +419,9 @@ def test_aviso_descongelar(fake, monkeypatch):
         assert avisos.avisa_descongelar(m, c, HOY, _ha_notify(n)) is False   # el pollo de mañana se cocina
         db.marca_del_congelador(c, _d(1), "dinner", "r2")
         db.mete_borrador(c, manana, "lunch", "r3", congelador=True)
+        assert avisos.avisa_descongelar(m, c, HOY, _ha_notify(n)) is False   # no consta ninguna ración
+        db.suma_congelador(c, "r2", 1)
+        db.suma_congelador(c, "r3", 1)
         assert avisos.avisa_descongelar(m, c, HOY, _ha_notify(n)) is True
         db.marca_descongelado(c, manana, "dinner", True)
         db.marca_descongelado(c, manana, "lunch", True)
@@ -455,3 +460,49 @@ def test_aviso_sin_destino_o_con_ha_caido(monkeypatch):
     monkeypatch.setenv("HA_NOTIFY", "mobile_app_movil")
     caido = HA("http://ha", "t", "", transport=httpx.MockTransport(lambda req: httpx.Response(500)))
     assert avisos.envia("t", "m", caido) is False
+
+
+def test_sin_respaldo():
+    from panel.generar import sin_respaldo
+    platos = [(_d(2), "dinner", "r2", None),          # sale del congelador
+              (_d(1), "lunch", "r2", 1),              # antes se cocina y sobra 1
+              (_d(3), "lunch", "r2", None),           # esta ya no tiene de dónde salir
+              (_d(3), "dinner", "r1", 0)]
+    assert sin_respaldo({}, platos) == {(_d(3), "lunch")}
+    assert sin_respaldo({"r2": 1}, platos) == set()
+    # Mismo día: la comida va antes que la cena.
+    assert sin_respaldo({}, [(_d(1), "dinner", "r2", 1), (_d(1), "lunch", "r2", None)]) == {(_d(1), "lunch")}
+
+
+def test_no_consta_y_cocinar(cli, fake, ha):
+    fake.plan[4]["text"] = "Del congelador"
+    _pollo_del_congelador()
+    j = cli.get("/api/plan").json()
+    [pollo] = [e for e in j["semana"] if e["id"] == 4]
+    assert pollo["del_congelador"] and pollo["no_consta"]
+    assert [e["no_consta"] for e in j["descongelar"]] == [True]
+    assert not any(e["no_consta"] for e in j["semana"] if e["id"] != 4)
+    cli.post("/api/congelador/r2", json={"delta": 1})            # "Sí lo tengo"
+    assert not [e for e in cli.get("/api/plan").json()["semana"] if e["id"] == 4][0]["no_consta"]
+    cli.post("/api/congelador/r2", json={"delta": -1})
+    assert cli.post("/api/plan/4/cocinar").json() == {"fecha": _d(1), "tipo": "dinner"}
+    j = cli.get("/api/plan").json()
+    [pollo] = [e for e in j["semana"] if e["id"] == 4]
+    assert not pollo["del_congelador"] and not pollo["no_consta"]
+    assert j["descongelar"] == [] and fake.plan[4]["text"] == ""
+    assert "Pollo al curry" in [x["titulo"] for x in cli.get("/api/compra/plan").json()["platos"]]
+
+
+def test_no_consta_en_borrador(cli, fake):
+    with db.conexion() as c:
+        b = db.mete_borrador(c, HOY + dt.timedelta(days=3), "lunch", "r2", congelador=True)
+        db.mete_borrador(c, HOY + dt.timedelta(days=4), "lunch", "r2", congelador=True)
+    # La cena de mañana es pollo cocinado (2 raciones): sobra 1, para el día 3; el 4 no.
+    faltan = {(e["fecha"], e["tipo"]) for e in cli.get("/api/plan").json()["semana"] if e["no_consta"]}
+    assert faltan == {(_d(4), "lunch")}
+    cli.post(f"/api/borrador/{b['id']}/cocinar")
+    with db.conexion() as c:
+        assert [f["congelador"] for f in db.borrador(c, HOY, HOY + dt.timedelta(days=9))] == [0, 1]
+    # Ahora el día 3 se cocina (sobra otra) y el 4 ya tiene de dónde salir.
+    assert not any(e["no_consta"] for e in cli.get("/api/plan").json()["semana"])
+    assert cli.post("/api/borrador/999/cocinar").status_code == 404

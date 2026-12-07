@@ -19,7 +19,7 @@ import os
 import sqlite3
 import sys
 
-from . import config, db, ingredientes
+from . import config, db, generar, ingredientes
 from .ha import HA
 from .mealie import TIPOS_PANEL, Mealie
 
@@ -57,7 +57,8 @@ def _lista(cosas: list[str]) -> str:
 
 def por_descongelar(m: Mealie, c: sqlite3.Connection, manana: dt.date) -> list[tuple[str, str]]:
     """(tipo, nombre) de las raciones del congelador de `manana` que siguen sin pasar
-    al frigo. Igual que el bloque Descongelar del panel: plan aprobado y borrador."""
+    al frigo. Igual que el bloque Descongelar del panel: plan aprobado y borrador.
+    Las que no constan en el congelador (generar.sin_respaldo) no se mandan sacar."""
     frigo = db.descongelados(c, manana)
     del_cong = db.del_congelador(c, manana, manana)
     nombres = {(f["clave"], f["unidad"]): f["nombre"] for f in db.congelados(c)}
@@ -66,15 +67,24 @@ def por_descongelar(m: Mealie, c: sqlite3.Connection, manana: dt.date) -> list[t
         nombre = nombres.get((a["clave"], a["unidad"]), a["clave"])
         sacar.setdefault((a["tipo"], a["receta_id"]), []).append(
             ingredientes.texto_con_cantidad(nombre, a["cantidad"], a["unidad"]).lower())
-    plan = [e for e in m.plan(manana, manana) if e["entryType"] in TIPOS_PANEL]
+    # Lo que no consta en el congelador no se manda sacar: el panel ya avisa de ello.
+    hoy = manana - dt.timedelta(days=1)
+    generar.sincroniza(m, c, hoy)   # el inventario, al día aunque nadie haya abierto el panel
+    hoy_y_manana = [e for e in m.plan(hoy, manana) if e["entryType"] in TIPOS_PANEL]
+    borrador_2d = db.borrador(c, hoy, manana)
+    recetas = {r["id"]: r for r in m.recetas()} if borrador_2d else {}
+    faltan = generar.sin_respaldo(db.congelador(c), generar.platos_congelador(
+        hoy_y_manana, db.del_congelador(c, hoy, manana), borrador_2d, recetas))
+    plan = [e for e in hoy_y_manana if e["date"] == manana.isoformat()]
     nombre = lambda e: (e.get("recipe") or {}).get("name") or e.get("title") or ""  # noqa: E731
-    out = [(e["entryType"], nombre(e)) for e in plan if (e["date"], e["entryType"]) in del_cong]
+    out = [(e["entryType"], nombre(e)) for e in plan
+           if (e["date"], e["entryType"]) in del_cong and (e["date"], e["entryType"]) not in faltan]
     # Ingredientes sueltos apartados: "lubina (1 filete) para Lubina al horno".
     out += [(e["entryType"], f"{_lista(sacar[k])} para {nombre(e)}")
             for e in plan if (k := (e["entryType"], e.get("recipeId"))) in sacar]
-    borrador = [f for f in db.borrador(c, manana, manana) if f["congelador"]]
+    borrador = [f for f in borrador_2d if f["fecha"] == manana.isoformat() and f["congelador"]
+                and (f["fecha"], f["tipo"]) not in faltan]
     if borrador:
-        recetas = {r["id"]: r for r in m.recetas()}
         out += [(f["tipo"], (recetas.get(f["receta_id"]) or {}).get("name", "")) for f in borrador]
     return sorted(((t, n) for t, n in out if t not in frigo), key=lambda x: x[0] != "lunch")
 

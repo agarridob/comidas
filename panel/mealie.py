@@ -75,6 +75,9 @@ class Mealie:
         nueva = dt.date.fromisoformat(entrada["date"]) + dt.timedelta(days=dias)
         return self._actualiza(entrada, date=nueva.isoformat())
 
+    def cambia_nota(self, entrada: dict, texto: str) -> dict:
+        return self._actualiza(entrada, text=texto)
+
     def crea_entrada(self, fecha: dt.date, tipo: str, receta_id: str, texto: str = "") -> dict:
         r = self._c.post(
             "/api/households/mealplans",

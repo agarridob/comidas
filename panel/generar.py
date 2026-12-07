@@ -229,6 +229,61 @@ def disponible(m: Mealie, c: sqlite3.Connection, lunes: dt.date, hoy: dt.date) -
     return {k: v for k, v in stock.items() if v > 0}
 
 
+def platos_congelador(entradas: list[dict], del_cong: set[tuple[str, str]], borrador: list[dict],
+                      recetas: dict[str, dict]) -> list[tuple[str, str, str, int | None]]:
+    """Lo que mueve el congelador, plato a plato: (fecha, tipo, receta_id, sobran), con
+    sobran = None si es una ración que sale del congelador, o las raciones que entran
+    al cocinarlo (0 si no es congelable). Entradas de Mealie y filas del borrador."""
+    out = [(e["date"], e["entryType"], e["recipeId"],
+            None if (e["date"], e["entryType"]) in del_cong
+            else raciones(e.get("recipe")) - 1 if es_congelable(e.get("recipe")) else 0)
+           for e in entradas if e.get("recipeId")]
+    for b in borrador:
+        r = recetas.get(b["receta_id"])
+        out.append((b["fecha"], b["tipo"], b["receta_id"],
+                    None if b["congelador"] else raciones(r) - 1 if es_congelable(r) else 0))
+    return out
+
+
+def sin_respaldo(stock: dict[str, int], platos: list[tuple[str, str, str, int | None]]) -> set[tuple[str, str]]:
+    """(fecha, tipo) de las raciones del congelador que no salen de ningún sitio: ni del
+    inventario ni de un congelable cocinado antes. Pasa cuando el borrador contó con
+    las sobras de un plato que al final no se hizo. `platos` desde hoy (el inventario
+    ya lleva aplicado lo de ayer y antes), de platos_congelador."""
+    quedan = dict(stock)
+    faltan = set()
+    for fecha, tipo, rid, sobran in sorted(platos, key=lambda p: (p[0], p[1] != "lunch")):
+        if sobran is not None:
+            quedan[rid] = quedan.get(rid, 0) + sobran
+        elif quedan.get(rid, 0) > 0:
+            quedan[rid] -= 1
+        else:
+            faltan.add((fecha, tipo))
+    return faltan
+
+
+def cocina_borrador(c: sqlite3.Connection, borrador_id: int) -> dict | None:
+    """Una ración del congelador del borrador que no está: el plato se cocina."""
+    fila = db.borrador_uno(c, borrador_id)
+    if fila is None:
+        return None
+    db.cocina_borrador(c, borrador_id)
+    return {"fecha": fila["fecha"], "tipo": fila["tipo"]}
+
+
+def cocina_aprobado(m: Mealie, c: sqlite3.Connection, entrada_id: int) -> dict:
+    """Una ración del congelador aprobada que no está: deja de serlo y se cocina. Entra
+    en la compra, se va el aviso de descongelar y, si es congelable, sus raciones de
+    más entrarán al congelador al pasar el día. Fuera también la nota de Mealie."""
+    e = m.entrada(entrada_id)
+    db.borra_del_congelador(c, e["date"], e["entryType"])
+    db.marca_descongelado(c, dt.date.fromisoformat(e["date"]), e["entryType"], False)
+    nota = (e.get("text") or "").replace("Del congelador", "").strip()
+    if nota != (e.get("text") or ""):
+        m.cambia_nota(e, nota)
+    return {"fecha": e["date"], "tipo": e["entryType"]}
+
+
 def genera(m: Mealie, c: sqlite3.Connection, lunes: dt.date, hoy: dt.date,
            rng: random.Random | None = None) -> list[dict]:
     """Genera (o regenera) el borrador de la semana de `lunes` en la base de datos.

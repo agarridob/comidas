@@ -157,11 +157,18 @@ def plan() -> JSONResponse:
     sacar: dict[tuple[str, str, str], list[str]] = {}
     for a in apartados:
         sacar.setdefault((a["fecha"], a["tipo"], a["receta_id"]), []).append(texto_apartado(a))
+    # Raciones del congelador que no salen de ningún sitio (el borrador contó con las
+    # sobras de algo que no se hizo): ni se descongelan ni se dejan fuera de la compra
+    # sin avisar.
+    faltan = generar.sin_respaldo(stock, generar.platos_congelador(
+        [e for e in crudo if e["date"] >= hoy.isoformat()], del_cong, filas, recetas))
     entradas = [{**_entrada(e, valoraciones), "del_congelador": (e["date"], e["entryType"]) in del_cong,
+                 "no_consta": (e["date"], e["entryType"]) in faltan,
                  "congelados": sacar.get((e["date"], e["entryType"], e.get("recipeId")), [])}
                 for e in crudo]
     entradas += [{**_entrada(_como_entrada(f, recetas), valoraciones, borrador=True),
-                  "del_congelador": bool(f["congelador"]), "notas_receta": notas.get(f["receta_id"], [])}
+                  "del_congelador": bool(f["congelador"]), "no_consta": (f["fecha"], f["tipo"]) in faltan,
+                  "notas_receta": notas.get(f["receta_id"], [])}
                  for f in filas]
     entradas.sort(key=lambda e: (e["fecha"], e["tipo"] != "lunch"))
     del_dia = lambda d: [e for e in entradas if e["fecha"] == d.isoformat()]  # noqa: E731
@@ -311,6 +318,22 @@ def quita_aprobado(entrada_id: int) -> dict:
     para deshacer con /api/huecos/poner."""
     with _cliente() as m, db.conexion() as c:
         return generar.quita_aprobado(m, c, entrada_id)
+
+
+@app.post("/api/borrador/{borrador_id}/cocinar")
+def cocina_borrador(borrador_id: int) -> dict:
+    """Una ración del congelador que no está: el plato se cocina (y entra en la compra)."""
+    with db.conexion() as c:
+        r = generar.cocina_borrador(c, borrador_id)
+    if r is None:
+        raise HTTPException(404, "Ese plato ya no está en el borrador")
+    return r
+
+
+@app.post("/api/plan/{entrada_id}/cocinar")
+def cocina_aprobado(entrada_id: int) -> dict:
+    with _cliente() as m, db.conexion() as c:
+        return generar.cocina_aprobado(m, c, entrada_id)
 
 
 class Poner(BaseModel):

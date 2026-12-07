@@ -165,6 +165,11 @@ def cambia_borrador(c: sqlite3.Connection, id_: int, receta_id: str) -> None:
     c.execute("UPDATE borrador SET receta_id = ?, congelador = 0 WHERE id = ?", (receta_id, id_))
 
 
+def cocina_borrador(c: sqlite3.Connection, id_: int) -> None:
+    """La misma receta, pero cocinada: deja de ser una ración del congelador."""
+    c.execute("UPDATE borrador SET congelador = 0 WHERE id = ?", (id_,))
+
+
 def borra_borrador(c: sqlite3.Connection, desde: dt.date, hasta: dt.date | None = None) -> int:
     hasta = hasta or dt.date.max
     return c.execute("DELETE FROM borrador WHERE fecha BETWEEN ? AND ?",
