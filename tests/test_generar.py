@@ -132,10 +132,25 @@ def test_elige_deja_hueco_antes_que_cambiar_categoria():
     assert generar.elige(solo_comidas, ["dinner", "lunch"], [], set(), random.Random(0))[0] is None
 
 
-def test_elige_evita_recientes_si_puede():
-    recientes = {f"r{40 + i}" for i in range(6)}
-    elegidas = generar.elige(_recetario(), TIPOS, [], recientes, random.Random(1))
-    assert not recientes & {r["id"] for r in elegidas}
+def test_recientes_pesan_menos_pero_pueden_salir():
+    """Dos comidas iguales salvo que una se planificó hace poco: sale menos, no nunca."""
+    rs = [_receta(1), _receta(2)]
+    salen = Counter(generar.elige(rs, ["lunch"], [], {"r1"}, random.Random(s))[0]["id"] for s in range(2000))
+    assert 0 < salen["r1"] < salen["r2"]
+    assert salen["r1"] / 2000 == pytest.approx(config.PESO_RECIENTE / (1 + config.PESO_RECIENTE), abs=0.04)
+
+
+def test_excluye_no_sale_nunca():
+    rs = [_receta(1), _receta(2)]
+    assert all(generar.elige(rs, ["lunch"], [], set(), random.Random(s), excluye={"r1"})[0]["id"] == "r2"
+               for s in range(50))
+
+
+def test_como_mucho_dos_ensaladas():
+    rs = [_receta(i, "ensalada", rating=5) for i in range(8)] + [_receta(10 + i) for i in range(8)]
+    for s in range(20):
+        elegidas = generar.elige(rs, ["lunch"] * 6, [], set(), random.Random(s))
+        assert sum("ensalada" in generar._slugs(r) for r in elegidas) <= 2
 
 
 def _lentejas(raciones=4):

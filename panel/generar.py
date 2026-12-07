@@ -54,10 +54,14 @@ def _cabe(receta: dict, cuenta: Counter) -> bool:
     return all(cuenta[s] < config.MAXIMOS[s] for s in _slugs(receta) if s in config.MAXIMOS)
 
 
-def _sortea(candidatas: list[dict], rng: random.Random, favoritas: set[str] = frozenset()) -> dict | None:
+def _sortea(candidatas: list[dict], rng: random.Random, favoritas: set[str] = frozenset(),
+            recientes: set[str] = frozenset()) -> dict | None:
     if not candidatas:
         return None
-    pesos = [peso(r) * (config.PESO_CONGELADO if r["id"] in favoritas else 1) for r in candidatas]
+    pesos = [peso(r)
+             * (config.PESO_CONGELADO if r["id"] in favoritas else 1)
+             * (config.PESO_RECIENTE if r["id"] in recientes else 1)
+             for r in candidatas]
     return rng.choices(candidatas, weights=pesos)[0]
 
 
@@ -80,26 +84,27 @@ def sirve_para(receta: dict, tipo: str) -> bool:
 
 
 def elige(recetas: list[dict], tipos: list[str], fijas: list[dict], recientes: set[str],
-          rng: random.Random, favoritas: set[str] = frozenset()) -> list[dict | None]:
+          rng: random.Random, favoritas: set[str] = frozenset(),
+          excluye: set[str] = frozenset()) -> list[dict | None]:
     """Elige una receta distinta para cada hueco de `tipos` (lunch/dinner), alineada
     con él, de modo que junto con `fijas` (ya en la semana) se cumplan mínimos y
     máximos. La categoría (comida/cena) nunca se relaja: antes queda el hueco a None.
-    Primero se cubren los mínimos, luego se rellena; si faltan recetas, se relaja
-    primero no repetir las recientes y después las reglas de variedad. Las `favoritas`
-    (usan algo del congelador) pesan más en el sorteo."""
-    usadas = {r["id"] for r in fijas}
+    Primero se cubren los mínimos, luego se rellena; si faltan recetas, se relajan
+    las reglas de variedad. Las `recientes` (planificadas hace poco) pesan menos en el
+    sorteo y las `favoritas` (usan algo del congelador), más. Las de `excluye` no salen
+    (la que se está cambiando con "Cambiar")."""
+    usadas = {r["id"] for r in fijas} | set(excluye)
     cuenta = Counter(s for r in fijas for s in _slugs(r))
     out: list[dict | None] = [None] * len(tipos)
 
     def libres(tipo: str | None = None) -> list[int]:
         return [i for i, t in enumerate(tipos) if out[i] is None and (tipo is None or t == tipo)]
 
-    def pool(tipo: str | None, *, etiqueta: str | None = None, sin_recientes=True, con_reglas=True) -> list[dict]:
+    def pool(tipo: str | None, *, etiqueta: str | None = None, con_reglas=True) -> list[dict]:
         return [
             r for r in recetas
             if r["id"] not in usadas
             and (tipo is None or sirve_para(r, tipo))
-            and (not sin_recientes or r["id"] not in recientes)
             and (etiqueta is None or etiqueta in _slugs(r))
             and (not con_reglas or _cabe(r, cuenta))
         ]
@@ -115,9 +120,7 @@ def elige(recetas: list[dict], tipos: list[str], fijas: list[dict], recientes: s
     for etiqueta, minimo in config.MINIMOS.items():
         while cuenta[etiqueta] < minimo and libres():
             cands = [r for r in pool(None, etiqueta=etiqueta) if any(sirve_para(r, t) for t in tipos_libres())]
-            cands = cands or [r for r in pool(None, etiqueta=etiqueta, sin_recientes=False)
-                              if any(sirve_para(r, t) for t in tipos_libres())]
-            r = _sortea(cands, rng, favoritas)
+            r = _sortea(cands, rng, favoritas, recientes)
             if r is None:
                 break
             tipo = max((t for t in tipos_libres() if sirve_para(r, t)), key=lambda t: len(libres(t)))
@@ -127,9 +130,8 @@ def elige(recetas: list[dict], tipos: list[str], fijas: list[dict], recientes: s
     rng.shuffle(pendientes)
     for i in pendientes:
         t = tipos[i]
-        r = (_sortea(pool(t), rng, favoritas)
-             or _sortea(pool(t, sin_recientes=False), rng, favoritas)
-             or _sortea(pool(t, sin_recientes=False, con_reglas=False), rng, favoritas))
+        r = (_sortea(pool(t), rng, favoritas, recientes)
+             or _sortea(pool(t, con_reglas=False), rng, favoritas, recientes))
         if r is not None:   # si no, el hueco se queda libre
             toma(r, i)
     return out
@@ -172,7 +174,7 @@ def coloca_congelador(huecos_: list[tuple[dt.date, str]], disponibles: dict[str,
 # --- Contra Mealie y la base de datos del panel -------------------------------------
 
 def _recientes(m: Mealie, lunes: dt.date) -> set[str]:
-    desde = lunes - dt.timedelta(days=config.DIAS_SIN_REPETIR)
+    desde = lunes - dt.timedelta(days=config.DIAS_RECIENTES)
     return {e["recipeId"] for e in m.plan(desde, lunes - dt.timedelta(days=1)) if e.get("recipeId")}
 
 
@@ -304,7 +306,7 @@ def genera(m: Mealie, c: sqlite3.Connection, lunes: dt.date, hoy: dt.date,
     resto = [i for i in range(len(libres)) if i not in del_congelador]
     # Lo del congelador cuenta para las reglas y no se vuelve a sortear esa semana.
     fijas += list(del_congelador.values())
-    recientes = _recientes(m, lunes) | {r["id"] for r in del_congelador.values()}
+    recientes = _recientes(m, lunes)
     favoritas = usan_congelado(recetas, {f["clave"] for f in db.congelado_libre(c)})
     sorteo = elige(recetas, [libres[i][1] for i in resto], fijas, recientes, rng, favoritas)
     elegidas: dict[int, tuple[dict, bool]] = {i: (r, True) for i, r in del_congelador.items()}
@@ -334,16 +336,16 @@ def cambia(m: Mealie, c: sqlite3.Connection, borrador_id: int, rng: random.Rando
 def _sortea_hueco(m: Mealie, c: sqlite3.Connection, fecha: dt.date, tipo: str, rng: random.Random, *,
                   sin_borrador: int | None = None, evita: str | None = None) -> dict | None:
     """Una receta para un hueco, respetando el resto de su semana (lo aprobado en Mealie
-    y el borrador, salvo la fila `sin_borrador`). `evita` cuenta como reciente."""
+    y el borrador, salvo la fila `sin_borrador`). `evita` no puede salir."""
     lunes = fecha - dt.timedelta(days=fecha.weekday())
     recetas = m.recetas()
     por_id = {r["id"]: r for r in recetas}
     ids = [e.get("recipeId") for e in m.plan(*_semana(lunes))]
     ids += [b["receta_id"] for b in db.borrador(c, *_semana(lunes)) if b["id"] != sin_borrador]
     resto = [por_id[i] for i in ids if i in por_id]
-    recientes = _recientes(m, lunes) | ({evita} if evita else set())
     favoritas = usan_congelado(recetas, {f["clave"] for f in db.congelado_libre(c)})
-    return elige(recetas, [tipo], resto, recientes, rng, favoritas)[0]
+    return elige(recetas, [tipo], resto, _recientes(m, lunes), rng, favoritas,
+                 excluye={evita} if evita else set())[0]
 
 
 def quita_borrador(c: sqlite3.Connection, borrador_id: int) -> dict | None:

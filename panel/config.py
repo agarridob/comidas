@@ -24,6 +24,8 @@ MAXIMOS = {
     # Proteínas: como mucho 3 de cada una, salvo el pollo, sin límite.
     "carne": 3, "pescado": 3, "marisco": 3, "huevo": 3, "legumbres": 3,
     "pasta": 2, "arroz": 2,
+    # Para comer se queda corta: como mucho 2 ensaladas a la semana.
+    "ensalada": 2,
 }
 
 # Peso de cada receta en el sorteo = estrellas². Sin valorar (o 0) cuenta como 3★:
@@ -39,8 +41,10 @@ ETIQUETA_CONGELABLE = "congelable"
 # llevan en el nombre pesan esto más en el sorteo, para que no se queden olvidados.
 PESO_CONGELADO = 3
 
-# No repetir recetas planificadas en los últimos N días.
-DIAS_SIN_REPETIR = 14
+# Lo planificado en los últimos N días puede volver a salir, pero pesa menos en el
+# sorteo (por PESO_RECIENTE). Dentro de una misma semana nunca se repite.
+DIAS_RECIENTES = 14
+PESO_RECIENTE = 1 / 3
 
 # --- Compra ----------------------------------------------------------------------------
 # Básicos de despensa: al pasar los ingredientes del plan a la compra salen
