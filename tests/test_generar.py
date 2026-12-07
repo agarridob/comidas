@@ -44,6 +44,7 @@ class PlanFake:
         self.recetas = {r["id"]: r for r in recetas}
         self.plan: dict[int, dict] = {}
         self.comentarios: list[dict] = []
+        self.pedidas: list[str] = []   # slugs de recetas completas pedidas
         self._sig = 1
 
     def mete(self, fecha: dt.date, tipo: str, receta_id: str, texto: str = "") -> int:
@@ -61,6 +62,11 @@ class PlanFake:
             return httpx.Response(200, json={"items": self.comentarios, "total_pages": 1})
         if p == "/api/recipes":
             return httpx.Response(200, json={"items": list(self.recetas.values()), "total_pages": 1})
+        if p.startswith("/api/recipes/"):
+            slug = p.rsplit("/", 1)[1]
+            self.pedidas.append(slug)
+            r = next((r for r in self.recetas.values() if r["slug"] == slug), None)
+            return httpx.Response(200, json=r) if r else httpx.Response(404, json={"detail": "Not Found"})
         if p == "/api/households/mealplans" and m == "GET":
             a, b = req.url.params["start_date"], req.url.params["end_date"]
             es = sorted((e for e in self.plan.values() if a <= e["date"] <= b), key=lambda e: e["date"])

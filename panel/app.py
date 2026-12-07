@@ -146,9 +146,17 @@ def plan() -> JSONResponse:
             nevera = db.nevera(c)
         crudo = [e for e in m.plan(desde, hasta) if e["entryType"] in TIPOS_PANEL]
         valoraciones = m.mis_valoraciones()
-        recetas = {r["id"]: r for r in m.recetas()} if (filas or stock) else {}
+        recetas = {r["id"]: r for r in m.recetas()} if (filas or stock or nevera) else {}
         # Las notas de cada receta se enseñan en el borrador, para decidir al revisarlo.
         comentarios = m.comentarios() if filas else []
+        # Lo de la nevera se busca también en los ingredientes de los platos que llegan a tiempo.
+        ings: generar.Ingredientes = {}
+        if nevera:
+            tope = max(n["hasta"] for n in nevera).isoformat()
+            rs = [e.get("recipe") for e in crudo if hoy.isoformat() <= e["date"] <= tope]
+            rs += [recetas.get(f["receta_id"]) for f in filas if f["fecha"] <= tope]
+            with db.conexion() as c:
+                ings = generar.claves_ingredientes(m, c, [r for r in rs if r])
     notas: dict[str, list[dict]] = {}
     for c in comentarios:
         notas.setdefault(c.get("recipeId"), []).append(_nota(c))
@@ -174,7 +182,7 @@ def plan() -> JSONResponse:
     entradas.sort(key=lambda e: (e["fecha"], e["tipo"] != "lunch"))
     # Nevera: qué platos usan cada cosa a tiempo (desde hoy hasta su fecha límite).
     a_tiempo = lambda n, e: hoy.isoformat() <= e["fecha"] <= n["hasta"].isoformat() \
-        and generar.usa(e["titulo"], n["clave"])  # noqa: E731
+        and generar.lleva_receta(e["titulo"], e["receta_id"], n["clave"], ings)  # noqa: E731
     for e in entradas:
         e["nevera"] = [n["nombre"] for n in nevera if a_tiempo(n, e)]
     del_dia = lambda d: [e for e in entradas if e["fecha"] == d.isoformat()]  # noqa: E731

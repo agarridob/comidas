@@ -399,7 +399,7 @@ function pintaHoy() {
   // Lo de la nevera que ningún plato usa antes de que se estropee.
   for (const n of (p.nevera || []).filter(n => !n.platos.length)) h.push(`<div class="card aviso-nevera"><div class="ico">🥬</div><div>
       <b>Tienes ${esc(n.nombre.toLowerCase())} hasta ${hastaTxt(n.hasta)}</b> y ningún plato lo usa.
-      <div class="meta">Genera el borrador, o cambia (↻) o pon (＋) un plato de antes de esa fecha: saldrá una receta que lo lleve en el nombre.</div>
+      <div class="meta">Genera el borrador, o cambia (↻) o pon (＋) un plato de antes de esa fecha: saldrá una receta que lo lleve.</div>
       <div class="fila"><button class="btn" onclick="vista('semana')">Ver el plan</button>
         <button class="btn" onclick="quitaNevera('${esc(n.clave)}')">Ya no lo tengo</button></div></div></div>`);
   const nb = p.semana.filter(e => e.borrador).length;
@@ -555,7 +555,7 @@ function htmlNevera() {
       <select id="nv-hasta" aria-label="Hasta cuándo se puede comer">${opciones}</select>
       <button class="btn">Apuntar</button></form>
     <div class="meta cg-ayuda">Lo fresco que hay que gastar pronto, con el último día en que se puede comer. El borrador
-      (y ↻ / ＋ en el plan) busca una receta que lo lleve en el nombre para un día de antes; la compra no lo vuelve a pedir
+      (y ↻ / ＋ en el plan) busca una receta que lo lleve (en el nombre o en los ingredientes) para un día de antes; la compra no lo vuelve a pedir
       para esos platos. Sale solo cuando pasa el día del plato, o cuando caduca.</div></div>`;
 }
 

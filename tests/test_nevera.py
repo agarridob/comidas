@@ -61,7 +61,7 @@ def test_genera_no_repite_si_ya_hay_plato(fake, m):
     fake.mete(DOMINGO_ANTES, "dinner", "r70")
     with db.conexion() as c:
         _apunta(c)
-        pendientes = generar._nevera_sin_plato(m, c, DOMINGO_ANTES, {})
+        pendientes = generar._nevera_sin_plato(m, c, DOMINGO_ANTES, {}, {})
         assert pendientes == []
 
 
@@ -113,6 +113,41 @@ def test_sincroniza_no_gasta_con_platos_de_antes_de_apuntarlo(fake, m):
         assert [n["clave"] for n in db.nevera(c)] == ["alita"]
 
 
+def _bocata(updated="v1") -> dict:
+    """Lleva pesto, pero no en el nombre."""
+    return {**_receta(72, cats=("cena",)), "name": "Bocata capresse", "updatedAt": updated,
+            "recipeIngredient": [{"note": "1 cucharada de pesto"}, {"note": "1 tomate"}]}
+
+
+def test_por_ingredientes_genera_cambia_y_sincroniza(fake, m):
+    fake.recetas["r72"] = _bocata()
+    with db.conexion() as c:
+        _apunta(c, "pesto", hasta=MARTES)
+        filas = generar.genera(m, c, LUNES, DOMINGO_ANTES, random.Random(3))
+        [b] = [f for f in filas if f["receta_id"] == "r72"]
+        assert b["fecha"] <= MARTES.isoformat() and b["tipo"] == "dinner"
+        # Cambiar otra cena no fuerza otro pesto: ya hay plato.
+        otra = next(f for f in filas if f["tipo"] == "dinner" and f["receta_id"] != "r72")
+        assert generar.cambia(m, c, otra["id"], random.Random(1), hoy=DOMINGO_ANTES)["receta_id"] != "r72"
+        # Aprobado y pasado el día, el pesto sale de la nevera.
+        generar.aprueba(m, c, DOMINGO_ANTES)
+        generar.sincroniza(m, c, dt.date.fromisoformat(b["fecha"]) + dt.timedelta(days=1))
+        assert db.nevera(c) == []
+
+
+def test_ingredientes_en_cache_hasta_que_cambia_la_receta(fake, m):
+    fake.recetas["r72"] = _bocata()
+    with db.conexion() as c:
+        assert generar.claves_ingredientes(m, c, [fake.recetas["r72"]])["r72"] == {"pesto", "tomate"}
+        generar.claves_ingredientes(m, c, [fake.recetas["r72"]])
+        assert fake.pedidas == ["receta-72"]                       # la segunda, de la caché
+        fake.recetas["r72"] = {**_bocata("v2"), "recipeIngredient": [{"note": "Albahaca"}]}
+        assert generar.claves_ingredientes(m, c, [fake.recetas["r72"]])["r72"] == {"albahaca"}
+        assert fake.pedidas == ["receta-72", "receta-72"]
+        # Una receta que ya no está en Mealie no rompe nada.
+        assert generar.claves_ingredientes(m, c, [{"id": "x", "slug": "no-existe"}]) == {}
+
+
 def test_separa_nevera_solo_a_tiempo():
     receta = {"name": "Alitas", "recipeIngredient": [{"note": "8 alitas de pollo"}, {"note": "1 limón"}]}
     nevera = [{"clave": "alita", "nombre": "Alitas", "hasta": LUNES, "desde": LUNES}]
@@ -142,15 +177,17 @@ def test_nevera_endpoints_y_aviso(cli, monkeypatch):
     assert cli.post("/api/nevera", json={"texto": "alitas", "hasta": _d(-1)}).status_code == 422
     assert cli.post("/api/nevera", json={"texto": "  ", "hasta": _d(1)}).status_code == 422
     nv = cli.get("/api/plan").json()["nevera"]
-    # Las pechugas no salen en ningún nombre; los calabacines tampoco: los dos sin plato.
-    assert [(n["nombre"], n["platos"]) for n in nv] == [("Pechugas de pollo", []), ("2 calabacines", [])]
+    # Las pechugas las lleva el pollo al curry de mañana (en sus ingredientes); los
+    # calabacines, ningún plato.
+    curry = [{"fecha": _d(1), "tipo": "dinner", "titulo": "Pollo al curry", "borrador": False}]
+    assert [(n["nombre"], n["platos"]) for n in nv] == [("Pechugas de pollo", curry), ("2 calabacines", [])]
     assert cli.post("/api/nevera/quitar", json={"clave": "calabacin"}).json() == {"quitado": True}
-    # Con "pollo" sí: el pollo al curry de mañana lo usa a tiempo.
-    cli.post("/api/nevera", json={"texto": "pollo", "hasta": _d(1)})
     j = cli.get("/api/plan").json()
-    pollo = next(n for n in j["nevera"] if n["clave"] == "pollo")
-    assert pollo["platos"] == [{"fecha": _d(1), "tipo": "dinner", "titulo": "Pollo al curry", "borrador": False}]
-    assert next(e for e in j["semana"] if e["id"] == 4)["nevera"] == ["Pollo"]
+    assert next(e for e in j["semana"] if e["id"] == 4)["nevera"] == ["Pechugas de pollo"]
+    # Por ingredientes: las lentejas de hoy llevan cebolla, aunque no lo diga el nombre.
+    cli.post("/api/nevera", json={"texto": "cebolla", "hasta": _d(0)})
+    cebolla = next(n for n in cli.get("/api/plan").json()["nevera"] if n["clave"] == "cebolla")
+    assert [p["titulo"] for p in cebolla["platos"]] == ["Lentejas", "Tortilla"]
     # Caducado: desaparece solo.
     monkeypatch.setattr(app_mod, "_hoy", lambda: HOY_PANEL + dt.timedelta(days=3))
     assert cli.get("/api/plan").json()["nevera"] == []

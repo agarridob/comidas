@@ -27,6 +27,7 @@ en el backup del servidor.
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
 import sqlite3
 from contextlib import closing, contextmanager
@@ -115,6 +116,15 @@ CREATE TABLE IF NOT EXISTS nevera (
     nombre  TEXT NOT NULL,
     hasta   TEXT NOT NULL,
     desde   TEXT NOT NULL
+);
+
+-- Caché de los ingredientes de cada receta (claves normalizadas, en JSON), para
+-- buscar lo de la nevera sin pedir a Mealie todas las recetas completas cada vez.
+-- marca: el updatedAt de Mealie; si cambia, se vuelve a pedir.
+CREATE TABLE IF NOT EXISTS claves_receta (
+    receta_id TEXT PRIMARY KEY,
+    marca     TEXT NOT NULL,
+    claves    TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS descongelado (
@@ -390,6 +400,17 @@ def saca_nevera(c: sqlite3.Connection, clave: str) -> bool:
 def caduca_nevera(c: sqlite3.Connection, hoy: dt.date) -> int:
     """Fuera lo que tenía que comerse antes de hoy."""
     return c.execute("DELETE FROM nevera WHERE hasta < ?", (hoy.isoformat(),)).rowcount
+
+
+def claves_receta(c: sqlite3.Connection) -> dict[str, tuple[str, list[str]]]:
+    """receta_id -> (marca, claves de sus ingredientes)."""
+    return {f["receta_id"]: (f["marca"], json.loads(f["claves"]))
+            for f in c.execute("SELECT receta_id, marca, claves FROM claves_receta")}
+
+
+def guarda_claves(c: sqlite3.Connection, receta_id: str, marca: str, claves: list[str]) -> None:
+    c.execute("INSERT OR REPLACE INTO claves_receta (receta_id, marca, claves) VALUES (?, ?, ?)",
+              (receta_id, marca, json.dumps(claves, ensure_ascii=False)))
 
 
 def procesados(c: sqlite3.Connection, desde: dt.date, hasta: dt.date) -> set[tuple[str, str, str]]:

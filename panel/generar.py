@@ -174,19 +174,54 @@ def coloca_congelador(huecos_: list[tuple[dt.date, str]], disponibles: dict[str,
 
 # --- Nevera ----------------------------------------------------------------------
 
-def sin_plato(nevera: list[dict], platos: list[tuple[str, str]]) -> list[dict]:
-    """Lo de la nevera que ningún plato usa a tiempo. `platos`: (fecha ISO, nombre) de
-    lo planificado desde hoy; un plato la usa si su nombre la lleva y cae no más tarde
-    de su fecha límite."""
+Ingredientes = dict[str, frozenset[str]]   # receta_id -> claves de sus ingredientes
+
+
+def lleva_receta(nombre: str, receta_id: str | None, clave: str, ings: Ingredientes) -> bool:
+    """¿La receta lleva eso de la nevera? En el nombre ("Alitas de pollo…") o entre
+    sus ingredientes ("Pesto" en el bocata capresse), como palabras enteras."""
+    return usa(nombre, clave) or any(f" {clave} " in f" {k} " for k in ings.get(receta_id) or ())
+
+
+def claves_ingredientes(m: Mealie, c: sqlite3.Connection, recetas: list[dict]) -> Ingredientes:
+    """Claves de los ingredientes de esas recetas (resúmenes de Mealie). El resumen no
+    trae ingredientes: se pide la receta completa, y se guarda en SQLite hasta que
+    cambie su updatedAt. Una receta que no se puede leer se queda sin ingredientes."""
+    cache = db.claves_receta(c)
+    out: Ingredientes = {}
+    for r in recetas:
+        if not r or not r.get("id") or r["id"] in out:
+            continue
+        marca = r.get("updatedAt") or r.get("dateUpdated") or ""
+        if r["id"] in cache and cache[r["id"]][0] == marca:
+            out[r["id"]] = frozenset(cache[r["id"]][1])
+            continue
+        try:
+            completa = m.receta(r["slug"])
+        except httpx.HTTPError:
+            continue
+        claves = sorted({ingredientes.clave(l.nombre) for ing in completa.get("recipeIngredient") or []
+                         for l in ingredientes.parsea_todas(ing)} - {""})
+        db.guarda_claves(c, r["id"], marca, claves)
+        out[r["id"]] = frozenset(claves)
+    return out
+
+
+def sin_plato(nevera: list[dict], platos: list[tuple[str, str, str | None]], ings: Ingredientes = {}) -> list[dict]:
+    """Lo de la nevera que ningún plato usa a tiempo. `platos`: (fecha ISO, nombre,
+    receta_id) de lo planificado desde hoy; un plato la usa si la lleva (nombre o
+    ingredientes) y cae no más tarde de su fecha límite."""
     return [n for n in nevera
-            if not any(f <= n["hasta"].isoformat() and usa(nombre, n["clave"]) for f, nombre in platos)]
+            if not any(f <= n["hasta"].isoformat() and lleva_receta(nombre, rid, n["clave"], ings)
+                       for f, nombre, rid in platos)]
 
 
 def coloca_nevera(huecos_: list[tuple[dt.date, str]], indices: list[int], pendientes: list[dict],
                   recetas: list[dict], fijas: list[dict], recientes: set[str],
-                  rng: random.Random) -> dict[int, dict]:
-    """A cada cosa de la nevera sin plato, una receta que la lleve en el nombre, en un
-    hueco de `indices` que caiga a tiempo (el más temprano que le sirva). Primero lo que
+                  rng: random.Random, ings: Ingredientes = {}) -> dict[int, dict]:
+    """A cada cosa de la nevera sin plato, una receta que la lleve (en el nombre o entre
+    sus ingredientes), en un hueco de `indices` que caiga a tiempo (el más temprano que
+    le sirva). Primero lo que
     caduca antes. Se respetan las reglas de variedad con `fijas` si se puede; si no, se
     relajan: antes que tirar algo, repetir. Lo que no encuentra receta o hueco a tiempo
     se queda sin colocar (el panel avisa). Devuelve índice -> receta."""
@@ -196,10 +231,12 @@ def coloca_nevera(huecos_: list[tuple[dt.date, str]], indices: list[int], pendie
     out: dict[int, dict] = {}
     for n in sorted(pendientes, key=lambda n: n["hasta"]):
         # Una receta ya colocada puede llevar también esto (pollo con pimientos).
-        if any(huecos_[i][0] <= n["hasta"] and usa(r.get("name") or "", n["clave"]) for i, r in out.items()):
+        if any(huecos_[i][0] <= n["hasta"] and lleva_receta(r.get("name") or "", r["id"], n["clave"], ings)
+               for i, r in out.items()):
             continue
         a_tiempo = [i for i in libres if huecos_[i][0] <= n["hasta"]]
-        cands = [r for r in recetas if r["id"] not in usadas and usa(r.get("name") or "", n["clave"])
+        cands = [r for r in recetas if r["id"] not in usadas
+                 and lleva_receta(r.get("name") or "", r["id"], n["clave"], ings)
                  and any(sirve_para(r, huecos_[i][1]) for i in a_tiempo)]
         r = _sortea([r for r in cands if _cabe(r, cuenta)], rng, recientes=recientes) or \
             _sortea(cands, rng, recientes=recientes)
@@ -219,18 +256,24 @@ def nombre_entrada(e: dict) -> str:
     return (e.get("recipe") or {}).get("name") or e.get("title") or ""
 
 
-def _nevera_sin_plato(m: Mealie, c: sqlite3.Connection, hoy: dt.date, por_id: dict[str, dict], *,
-                      sin_borrador: int | None = None, extra: list[tuple[str, str]] = ()) -> list[dict]:
+def _nevera_sin_plato(m: Mealie, c: sqlite3.Connection, hoy: dt.date, por_id: dict[str, dict],
+                      ings: Ingredientes, *, sin_borrador: int | None = None,
+                      extra: list[tuple[str, str, str | None]] = ()) -> list[dict]:
     """Lo de la nevera (sin caducar) que nada de lo planificado desde hoy usa a tiempo:
     ni lo aprobado en Mealie, ni el borrador (salvo la fila `sin_borrador`), ni `extra`."""
     items = [n for n in db.nevera(c) if n["hasta"] >= hoy]
     if not items:
         return []
     hasta = max(n["hasta"] for n in items)
-    platos = [(e["date"], nombre_entrada(e)) for e in m.plan(hoy, hasta)]
-    platos += [(b["fecha"], (por_id.get(b["receta_id"]) or {}).get("name") or "")
+    platos = [(e["date"], nombre_entrada(e), e.get("recipeId")) for e in m.plan(hoy, hasta)]
+    platos += [(b["fecha"], (por_id.get(b["receta_id"]) or {}).get("name") or "", b["receta_id"])
                for b in db.borrador(c, hoy, hasta) if b["id"] != sin_borrador]
-    return sin_plato(items, platos + list(extra))
+    return sin_plato(items, platos + list(extra), ings)
+
+
+def _ings_si_nevera(m: Mealie, c: sqlite3.Connection, hoy: dt.date, recetas: list[dict]) -> Ingredientes:
+    """Ingredientes de todas las recetas, solo si hay algo en la nevera (si no, no hacen falta)."""
+    return claves_ingredientes(m, c, recetas) if any(n["hasta"] >= hoy for n in db.nevera(c)) else {}
 
 
 # --- Contra Mealie y la base de datos del panel -------------------------------------
@@ -256,12 +299,14 @@ def sincroniza(m: Mealie, c: sqlite3.Connection, hoy: dt.date) -> None:
     nevera = db.nevera(c)
     hechos = db.procesados(c, desde, hasta)
     del_cong = db.del_congelador(c, desde, hasta)
-    for e in m.plan(desde, hasta):
+    nuevas = [e for e in m.plan(desde, hasta)
+              if e.get("recipeId") and (e["date"], e["entryType"], e["recipeId"]) not in hechos]
+    ings = claves_ingredientes(m, c, [e.get("recipe") for e in nuevas]) if nevera else {}
+    for e in nuevas:
         clave = (e["date"], e["entryType"], e.get("recipeId"))
-        if not e.get("recipeId") or clave in hechos:
-            continue
         for n in nevera:
-            if n["desde"].isoformat() <= e["date"] <= n["hasta"].isoformat() and usa(nombre_entrada(e), n["clave"]):
+            if n["desde"].isoformat() <= e["date"] <= n["hasta"].isoformat() and \
+                    lleva_receta(nombre_entrada(e), e["recipeId"], n["clave"], ings):
                 db.saca_nevera(c, n["clave"])
         if (e["date"], e["entryType"]) in del_cong:
             db.suma_congelador(c, e["recipeId"], -1)
@@ -376,9 +421,10 @@ def genera(m: Mealie, c: sqlite3.Connection, lunes: dt.date, hoy: dt.date,
     # Lo del congelador cuenta para las reglas y no se vuelve a sortear esa semana.
     fijas += list(del_congelador.values())
     recientes = _recientes(m, lunes)
-    pendientes = _nevera_sin_plato(m, c, hoy, por_id, extra=[
-        (libres[i][0].isoformat(), r.get("name") or "") for i, r in del_congelador.items()])
-    de_nevera = coloca_nevera(libres, resto, pendientes, recetas, fijas, recientes, rng)
+    ings = _ings_si_nevera(m, c, hoy, recetas)
+    pendientes = _nevera_sin_plato(m, c, hoy, por_id, ings, extra=[
+        (libres[i][0].isoformat(), r.get("name") or "", r["id"]) for i, r in del_congelador.items()])
+    de_nevera = coloca_nevera(libres, resto, pendientes, recetas, fijas, recientes, rng, ings)
     resto = [i for i in resto if i not in de_nevera]
     fijas += list(de_nevera.values())
     favoritas = usan_congelado(recetas, {f["clave"] for f in db.congelado_libre(c)})
@@ -424,10 +470,12 @@ def _sortea_hueco(m: Mealie, c: sqlite3.Connection, fecha: dt.date, tipo: str, r
     ids += [b["receta_id"] for b in db.borrador(c, *_semana(lunes)) if b["id"] != sin_borrador]
     resto = [por_id[i] for i in ids if i in por_id]
     recientes = _recientes(m, lunes)
-    pendientes = [n for n in _nevera_sin_plato(m, c, hoy, por_id, sin_borrador=sin_borrador) if fecha <= n["hasta"]]
+    ings = _ings_si_nevera(m, c, hoy, recetas)
+    pendientes = [n for n in _nevera_sin_plato(m, c, hoy, por_id, ings, sin_borrador=sin_borrador)
+                  if fecha <= n["hasta"]]
     if pendientes:
         r = coloca_nevera([(fecha, tipo)], [0], pendientes, [r for r in recetas if r["id"] != evita],
-                          resto, recientes, rng).get(0)
+                          resto, recientes, rng, ings).get(0)
         if r is not None:
             return r
     favoritas = usan_congelado(recetas, {f["clave"] for f in db.congelado_libre(c)})
